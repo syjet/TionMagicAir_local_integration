@@ -4,6 +4,7 @@ import glob
 import json
 import os
 import re
+import select
 import time
 import paho.mqtt.client as mqtt
 
@@ -170,15 +171,22 @@ def main():
     client.connect(MQTT_HOST, MQTT_PORT, 60)
     client.loop_start()
 
-    fd = os.open(device_path, os.O_RDWR)
+    fd = None
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     buffer = ""
     last_sent = {"bs310": 0.0, "host": 0.0}
+    last_valid = last_ping = time.monotonic()
 
     try:
+        fd = os.open(device_path, os.O_RDWR)
         send_hid_command(fd, "logenable")
         while True:
             now = time.monotonic()
+            if now - last_valid >= 120:
+                raise RuntimeError("Тишина от MagicAir > 120с, переоткрываем USB")
+            if now - last_valid >= 45 and now - last_ping >= 45:
+                send_hid_command(fd, "logenable")
+                last_ping = now
 
             if now - last_sent["host"] >= SYS_MONITOR_INTERVAL:
                 stats = get_host_stats()
@@ -186,6 +194,8 @@ def main():
                     client.publish("tion/bbb_magicair_host/state", json.dumps(stats))
                 last_sent["host"] = now
 
+            if not select.select([fd], [], [], 2.0)[0]:
+                continue
             raw = os.read(fd, 64)
             if not raw:
                 break
@@ -205,12 +215,14 @@ def main():
                 if m_bs and (now - last_sent["bs310"] >= PUBLISH_INTERVAL):
                     co2_bs = int(m_bs.group(4))
                     if co2_bs > 0:
+                        last_valid = now
                         state = {
                             "temp": float(m_bs.group(2)),
                             "hum": float(m_bs.group(3)),
                             "co2": co2_bs,
                         }
                         client.publish("tion/tion_magicair_bs310/state", json.dumps(state))
+                        client.publish("tion/tion_magicair_bs310/co2", str(co2_bs))
                         last_sent["bs310"] = now
 
                 # 2. Внешние датчики CO2+ (все вхождения в строке по MAC-адресу)
@@ -218,6 +230,7 @@ def main():
                     co2_val = int(m_co2.group(4))
                     if co2_val <= 0:
                         continue
+                    last_valid = now
 
                     mac_raw = m_co2.group(1).lower()
                     mac_clean = mac_raw.replace(":", "")
@@ -231,10 +244,12 @@ def main():
                             "co2": co2_val,
                         }
                         client.publish(f"tion/tion_co2plus_{mac_clean}/state", json.dumps(state))
+                        client.publish(f"tion/tion_co2plus_{mac_clean}/co2", str(co2_val))
                         last_sent[sensor_key] = now
 
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
         client.loop_stop()
         client.disconnect()
 
