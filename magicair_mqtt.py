@@ -38,6 +38,11 @@ RE_BASE_LED = re.compile(
 RE_LED_TOPIC = re.compile(r"tion/(tion_magicair_bs310|tion_co2plus_[0-9a-f]{12})/led/set")
 BASE_ID = "tion_magicair_bs310"
 DIAGNOSTICS_TOPIC = f"tion/{BASE_ID}/diagnostics/get"
+RE_IR_INVENTORY = re.compile(
+    r"dev\s+(?P<model>IRT_8001):\s*(?P<idx>\d+),\s*la\s+(?P<la>\d+),\s*t\s+0x8001,\s*st\s+0x[\da-f]+,\s*"
+    r"f\s+(?P<fw>0x[\da-f]+),\s*(?P<mac>(?:[\da-f]{2}:){5}[\da-f]{2}),",
+    re.I,
+)
 RE_BASE_INVENTORY = re.compile(
     r"dev\s+BS4_4000:\s*(?P<idx>0),\s*la\s+(?P<la>\d+),\s*t\s+0x4000,\s*st\s+0x[\da-f]+,\s*"
     r"f\s+(?P<fw>0x[\da-f]+),\s*(?P<mac>(?:[\da-f]{2}:){5}[\da-f]{2}),",
@@ -59,6 +64,7 @@ class LedControl:
         self.commands = queue.Queue(maxsize=32)
         self.addresses = {}
         self.base_info = {}
+        self.irda_info = {}
         self.hardware = {}
         self.board_temp = None
         self.refresh = threading.Event()
@@ -97,6 +103,8 @@ class LedControl:
                 self.base_info = info
                 publish_static_discovery(client, info)
                 self.publish_diagnostics(client)
+        for remote in RE_IR_INVENTORY.finditer(line):
+            self.observe_irda(client, remote)
         for match in RE_ADDRESS.finditer(line):
             idx = int(match["idx"])
             mac = match["mac"].lower()
@@ -104,6 +112,9 @@ class LedControl:
             for old_key, (old_idx, _) in list(self.addresses.items()):
                 if old_idx == idx or old_key == key:
                     del self.addresses[old_key]
+            if match["model"].upper() == "IRT_8001":
+                self.observe_irda(client, match)
+                continue
             if match["model"] != "CO2+_1001" or not 1 <= idx <= 255:
                 continue
             self.addresses[key] = (idx, now)
@@ -116,6 +127,31 @@ class LedControl:
             bright = re.search(r"\bbright\s+([01])\b", values)
             if bright:
                 client.publish(f"tion/{key}/led/state", "ON" if bright[1] == "1" else "OFF")
+
+    def observe_irda(self, client, match):
+        mac = match["mac"].lower()
+        dev_id = "tion_irda_" + mac.replace(":", "")
+        info = {
+            "mac": mac.upper(),
+            "idx": int(match["idx"]),
+            "la": int(match["la"]),
+            "fw": match["fw"],
+            "model": match["model"],
+        }
+        if self.irda_info.get(dev_id) != info:
+            publish_device_discovery(client, {
+                **info,
+                "dev_id": dev_id,
+                "dev_name": f"TION MagicAir IRDA ({mac[-5:].upper()})",
+                "manufacturer": "TION",
+                "state_topic": f"tion/{dev_id}/diagnostics",
+                "expire_after": 60,
+                "sensors": [],
+                "led_control": False,
+                "via_device": BASE_ID,
+            })
+            self.irda_info[dev_id] = info
+        client.publish(f"tion/{dev_id}/diagnostics", json.dumps(info))
 
     def publish_diagnostics(self, client):
         if self.base_info:
@@ -205,6 +241,8 @@ def publish_device_discovery(client, dev):
         "manufacturer": dev["manufacturer"],
         "model": dev["model"],
     }
+    if dev.get("via_device"):
+        device["via_device"] = dev["via_device"]
     if dev.get("mac"):
         device["connections"] = [["mac", dev["mac"].lower()]]
     if dev.get("fw"):
@@ -222,7 +260,7 @@ def publish_device_discovery(client, dev):
         }
         client.publish(f"homeassistant/button/{dev_id}_diagnostics/config",
                        json.dumps(button, ensure_ascii=False), retain=True)
-    if dev["manufacturer"] == "TION":
+    if dev["manufacturer"] == "TION" and dev.get("led_control", True):
         switch = {
             "device": device,
             "name": "Световая индикация",
@@ -242,6 +280,8 @@ def publish_device_discovery(client, dev):
     } if dev["manufacturer"] == "TION" else {}
     if dev_id == BASE_ID:
         diagnostics.update(HARDWARE_FIELDS.values())
+    if dev_id.startswith("tion_irda_"):
+        diagnostics["model"] = "Модель"
     sensors = list(dev["sensors"])
     sensors.extend((key, name, None, None, None, "diagnostic") for key, name in diagnostics.items())
     if dev_id == BASE_ID:
@@ -335,6 +375,7 @@ def on_connect(client, userdata, flags, rc):
     if rc == 0:
         client.subscribe([("tion/+/led/set", 0), (DIAGNOSTICS_TOPIC, 0)])
         discovered_co2plus.clear()
+        userdata.irda_info.clear()
         publish_static_discovery(client, userdata.base_info)
         userdata.read_led.set()
 

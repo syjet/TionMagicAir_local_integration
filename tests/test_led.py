@@ -51,6 +51,27 @@ class TestLed(unittest.TestCase):
             sensor = json.loads(data[f"homeassistant/sensor/{KEY}_{field}/config"])
             self.assertEqual(sensor["state_topic"], f"tion/{KEY}/diagnostics")
 
+    def test_irda_inventory_discovery(self):
+        key = "tion_irda_aabbccddee01"
+        topic = f"tion/{key}/diagnostics"
+        inventory = f"dev    IRT_8001:  1, la  2, t 0x8001, st 0x0000, f 0x00DF, {MAC},"
+        self.led.observe(self.client, inventory, self.now)
+        self.assertEqual(self.client.publish.call_args.args[0], topic)
+        self.assertEqual(json.loads(self.client.publish.call_args.args[1])["idx"], 1)
+        stream = f"dev  IRT_8001: f 0x00DF,  5, la  2, {MAC}:  wr 0, er 0x00, tm 0, cmdId 0"
+        self.led.observe(self.client, stream, self.now)
+        messages = {call.args[0]: call for call in self.client.publish.call_args_list}
+        state = messages[topic]
+        self.assertFalse(state.kwargs.get("retain", False))
+        self.assertEqual(json.loads(state.args[1]),
+                         {"idx": 5, "la": 2, "mac": MAC.upper(), "fw": "0x00DF", "model": "IRT_8001"})
+        for field in ("idx", "la", "mac", "fw", "model"):
+            config = json.loads(messages[f"homeassistant/sensor/{key}_{field}/config"].args[1])
+            self.assertEqual(config["state_topic"], topic)
+            self.assertEqual(config["entity_category"], "diagnostic")
+            self.assertEqual(config["device"]["via_device"], bridge["BASE_ID"])
+        self.assertFalse(any(name.startswith("homeassistant/switch/") for name in messages))
+
     def test_invalid(self):
         self.send().assert_not_called()
         self.observe(2)

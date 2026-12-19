@@ -78,3 +78,5 @@ MQTT_PASS=change_me
 systemctl status magicair-mqtt.service
 journalctl -u magicair-mqtt.service -f
 ```
+
+Мост автоматически обнаруживает ИК-пульт TION по записи `IRT_8001` в ответе `dev` или в потоке USB. Home Assistant показывает его отдельным устройством через BS310. Мост публикует модель, прошивку, MAC, индекс и логический адрес в `tion/tion_irda_<mac>/diagnostics`. Через 60 секунд без обновлений Home Assistant помечает эти данные недоступными. Поддерживается только диагностика.
